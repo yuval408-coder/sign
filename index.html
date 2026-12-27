@@ -33,6 +33,8 @@
   .done { text-align: center; padding: 30px 20px; }
   .done .check { width: 64px; height: 64px; border-radius: 50%; background: #dcfce7; color: var(--ok); display: grid; place-items: center; font-size: 32px; margin: 0 auto 12px; }
   .state { text-align: center; color: var(--muted); padding: 60px 0; }
+  input.missing, .sigpad.missing { border-color: var(--danger); }
+  .agree.missing { color: var(--danger); }
   .hidden { display: none !important; }
   @media (max-width: 600px) { .doc { padding: 18px 14px; border-radius: 10px; } }
 </style>
@@ -54,8 +56,8 @@
       <div style="display:flex;justify-content:space-between;align-items:end"><label>חתימה * <span style="font-weight:400">(עם האצבע או העכבר)</span></label><button class="btn small" id="clear" type="button">ניקוי</button></div>
       <canvas id="pad" class="sigpad"></canvas>
     </div>
-    <label class="agree"><input type="checkbox" id="agree"><span>קראתי את ההסכם, אני מסכים/ה לכל תנאיו, ומאשר/ת שחתימתי האלקטרונית מחייבת כחתימה בכתב יד.</span></label>
-    <button class="btn primary" id="submit" disabled>חתימה ושליחה</button>
+    <label class="agree" id="agreeRow"><input type="checkbox" id="agree"><span>קראתי את ההסכם, אני מסכים/ה לכל תנאיו, ומאשר/ת שחתימתי האלקטרונית מחייבת כחתימה בכתב יד.</span></label>
+    <button class="btn primary" id="submit">חתימה ושליחה</button>
     <div class="err" id="err"></div>
   </div>
 
@@ -74,14 +76,22 @@ let agreementId = '';
 const API = 'https://script.google.com/macros/s/AKfycbxp8MIKO-3ikFEkBKK3VBWNjWrT6q9NKa_sWE5nVaBB32sriHNgVjfpzAInpYEPvJZZ/exec';
 
 async function call(fn, ...args) {
-  const res = fn === 'getAgreementForSigning'
-    ? await fetch(API + '?api=agreement&id=' + encodeURIComponent(args[0]))
-    // text/plain keeps this a simple request, so the browser skips the CORS preflight Apps Script can't answer
-    : await fetch(API, { method: 'POST', headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-        body: JSON.stringify({ action: 'sign', id: args[0], input: args[1] }) });
-  if (!res.ok) throw new Error('שגיאת תקשורת, נסו שוב.');
-  const data = await res.json();
-  if (data && data.error && fn !== 'getAgreementForSigning') throw new Error(data.error);
+  const get = fn === 'getAgreementForSigning';
+  // a dropped mobile connection can leave a request hanging forever, so give up after a while
+  const stop = new AbortController(), timer = setTimeout(() => stop.abort(), get ? 20000 : 45000);
+  let data;
+  try {
+    const res = get
+      ? await fetch(API + '?api=agreement&id=' + encodeURIComponent(args[0]), { cache: 'no-store', signal: stop.signal })
+      // text/plain keeps this a simple request, so the browser skips the CORS preflight Apps Script can't answer
+      : await fetch(API, { method: 'POST', headers: { 'Content-Type': 'text/plain;charset=utf-8' }, signal: stop.signal,
+          body: JSON.stringify({ action: 'sign', id: args[0], input: args[1] }) });
+    if (!res.ok) throw new Error('HTTP ' + res.status);
+    data = await res.json();
+  } catch (e) {
+    throw new Error('שגיאת תקשורת, נסו שוב.');
+  } finally { clearTimeout(timer); }
+  if (data && data.error && !get) throw Object.assign(new Error(data.error), { fromServer: true });
   return data;
 }
 
@@ -149,26 +159,53 @@ function sigPng() {
 /* ---------- Form ---------- */
 let needsId = false;
 const idOk = () => { const n = $('clientId').value.replace(/\D/g, '').length; return n >= 5 && n <= 12; };
+// the button always answers a tap: it says what is missing instead of staying locked
+let sending = false;
+const missing = () => [
+  !$('name').value.trim() && ['שם מלא', 'name'], needsId && !idOk() && ['ת.ז או ע.מ / ח.פ (5 עד 12 ספרות)', 'clientId'],
+  !dirty && ['חתימה', 'pad'], !$('agree').checked && ['סימון האישור שקראתם את ההסכם', 'agreeRow']
+].filter(Boolean);
+function mark(list) { ['name', 'clientId', 'pad', 'agreeRow'].forEach(id => $(id).classList.toggle('missing', list.some(m => m[1] === id))); }
 function check() {
-  $('submit').disabled = !($('name').value.trim() && dirty && $('agree').checked && (!needsId || idOk()));
+  if ($('submit').dataset.tried) { const m = missing(); mark(m); if (!sending) $('err').textContent = m.length ? 'חסר: ' + m.map(x => x[0]).join(', ') : ''; }
 }
 $('name').addEventListener('input', check);
 $('clientId').addEventListener('input', check);
 $('agree').addEventListener('change', check);
 
+/** Sends once more if the connection drops, after checking that the first try did not go through. */
+async function send(input) {
+  for (let attempt = 1; ; attempt++) {
+    try { return await call('signAgreement', agreementId, input); } catch (e) {
+      const a = await call('getAgreementForSigning', agreementId).catch(() => null);
+      if (a && a.status === 'signed') return { email: a.clientEmail };
+      if (e.fromServer) throw e;
+      if (attempt === 2) throw new Error('השליחה לא הצליחה בגלל בעיית תקשורת. בדקו את החיבור לאינטרנט ולחצו שוב.');
+    }
+  }
+}
+
 $('submit').onclick = async () => {
-  $('err').textContent = '';
-  $('submit').disabled = true; $('submit').textContent = 'שולח…';
+  if (sending) return;
+  $('submit').dataset.tried = '1'; check();
+  const m = missing();
+  if (m.length) { $(m[0][1]).scrollIntoView({ block: 'center', behavior: 'smooth' }); return; }
+  sending = true;
+  $('submit').disabled = true; $('submit').textContent = 'שולח… זה יכול לקחת כמה שניות';
   try {
-    const res = await call('signAgreement', agreementId, {
+    const res = await send({
       name: $('name').value.trim(), signature: sigPng(), agent: navigator.userAgent,
       clientId: needsId ? $('clientId').value.trim() : '', clientIdType: $('clientIdType').value
     });
-    await show(true);
+    $('signCard').classList.add('hidden'); $('doneCard').classList.remove('hidden');
     $('doneText').textContent = `עותק חתום נשלח ל-${res.email}. אפשר לסגור את החלון.`;
+    await show(true).catch(() => {});
+    $('doneCard').scrollIntoView({ block: 'center' });
   } catch (e) {
     $('err').textContent = (e && e.message) || 'אירעה שגיאה, נסו שוב.';
-    $('submit').textContent = 'חתימה ושליחה'; check();
+  } finally {
+    sending = false;
+    $('submit').disabled = false; $('submit').textContent = 'חתימה ושליחה';
   }
 };
 
